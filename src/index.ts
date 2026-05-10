@@ -1,6 +1,5 @@
 import { Hono } from 'hono/quick'
-import { cors } from 'hono/cors'  
-import { cache } from 'hono/cache'
+import { cors } from 'hono/cors'
 import { sha256 } from 'hono/utils/crypto'
 import { basicAuth } from 'hono/basic-auth'
 
@@ -37,21 +36,19 @@ app.use('*', cors({
   maxAge: 86400
 }))
 
-// 2. キャッシュミドルウェア（GETリクエストのみ）
+// Worker 内部 Cache API ベースのキャッシュミドルウェアは廃止。
 //
-// 短めの TTL (5分) にしている理由:
-//   PUT /upload で書き込み直後の R2 オブジェクトが完全に整う前に、別の GET が
-//   来て空 body や 404 が Cache API にキャッシュされる race condition が起こ
-//   り得る。長い TTL ('public, max-age=3600' など) では、そのまま長時間
-//   空/古いレスポンスが固定化される。書き換え頻度が低い静止画用途では、
-//   TTL を短縮しても origin (R2) 負荷影響は無視できる。
-app.get('*', cache({
-  cacheName: 'r2-image-cache',
-  cacheControl: 'public, max-age=300',
-  wait: true,
-  // CORSヘッダーも含めてキャッシュされるように
-  vary: ['Origin', 'Access-Control-Request-Headers']
-}))
+// 旧実装は `hono/cache` の `caches.open('r2-image-cache')` ベースで、
+// `vary: ['Origin', 'Access-Control-Request-Headers']` 設定により cache key が
+// `{url}$Origin=...|Access-Control-Request-Headers=...` という形に膨らみ、
+// PUT /upload からの明示 invalidate (`cache.delete(url)`) と key が一致しない
+// ため、書き込み直前に保存された空 body / 古い body が長期間返り続ける状態を
+// 解消できなかった。
+//
+// ロゴ等の静止画 origin 配信は GET レスポンスの `Cache-Control` に基づき
+// Cloudflare CDN (エッジ層) が自動でキャッシュする。Worker 内部での重複
+// キャッシュは事故時の復旧手段に乏しく、削除コストの方が大きい。よって
+// CDN だけに任せる方針に切り替える。
 
 app.put('/upload', 
   basicAuth({
@@ -116,23 +113,20 @@ app.put('/upload',
         }
       })
 
-      // 同一キーへの上書きアップロード時、Hono cache middleware が保持していた
-      // 旧レスポンス (前バージョンの画像 or アップロード中の空レスポンス) を
-      // 明示的に無効化する。これをしないと、s-maxage=300 で Cloudflare CDN が
-      // 復旧しても worker 内部 Cache API が古い body を返し続ける窓ができる。
+      // 同一キーへの上書きアップロード時、Cloudflare CDN (エッジ層) に残る
+      // 旧レスポンスを明示的に無効化する。レスポンスヘッダの `s-maxage` で
+      // 自然 expire を待つこともできるが、書き込み直後はその窓中に古い body
+      // が返り続けるため、明示 purge する方が体験が良い。
       //
-      // 注: Hono の cache middleware は `caches.open(cacheName)` で取得した
-      // named cache を使うので、`caches.default` を delete しても消えない。
-      // 上の `app.get('*', cache({ cacheName: 'r2-image-cache', ... }))` と
-      // 同じ名前を `caches.open()` で開いて delete する必要がある。
-      // ベストエフォート: cache 操作の失敗で upload 自体は失敗扱いにしない。
+      // Cloudflare Workers の `caches.default` は worker subrequest と同じ
+      // エッジキャッシュ namespace。GET URL と同じ URL を渡せば該当エントリを
+      // 削除できる。ベストエフォート: cache 操作の失敗で upload 自体は失敗
+      // 扱いにしない (R2 への書き込み自体は成功している)。
       try {
         const cacheUrl = new URL(c.req.url)
         cacheUrl.pathname = `/${key}`
         cacheUrl.search = ''
-        const cacheKey = cacheUrl.toString()
-        const namedCache = await caches.open('r2-image-cache')
-        await namedCache.delete(cacheKey)
+        await caches.default.delete(cacheUrl.toString())
       } catch (cacheError) {
         console.warn('Cache invalidation skipped:', cacheError)
       }
