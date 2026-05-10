@@ -38,9 +38,16 @@ app.use('*', cors({
 }))
 
 // 2. キャッシュミドルウェア（GETリクエストのみ）
+//
+// 短めの TTL (5分) にしている理由:
+//   PUT /upload で書き込み直後の R2 オブジェクトが完全に整う前に、別の GET が
+//   来て空 body や 404 が Cache API にキャッシュされる race condition が起こ
+//   り得る。長い TTL ('public, max-age=3600' など) では、そのまま長時間
+//   空/古いレスポンスが固定化される。書き換え頻度が低い静止画用途では、
+//   TTL を短縮しても origin (R2) 負荷影響は無視できる。
 app.get('*', cache({
   cacheName: 'r2-image-cache',
-  cacheControl: 'public, max-age=3600',
+  cacheControl: 'public, max-age=300',
   wait: true,
   // CORSヘッダーも含めてキャッシュされるように
   vary: ['Origin', 'Access-Control-Request-Headers']
@@ -102,13 +109,34 @@ app.put('/upload',
         key = `${base}_${data.width}x${data.height}.${ext}`
       }
       
-      await c.env.BUCKET.put(key, file, { 
-        httpMetadata: { 
+      await c.env.BUCKET.put(key, file, {
+        httpMetadata: {
           contentType: type,
-          cacheControl: 'public, max-age=31536000'
-        } 
+          cacheControl: 'public, max-age=86400'
+        }
       })
-      
+
+      // 同一キーへの上書きアップロード時、Hono cache middleware が保持していた
+      // 旧レスポンス (前バージョンの画像 or アップロード中の空レスポンス) を
+      // 明示的に無効化する。これをしないと、s-maxage=300 で Cloudflare CDN が
+      // 復旧しても worker 内部 Cache API が古い body を返し続ける窓ができる。
+      //
+      // 注: Hono の cache middleware は `caches.open(cacheName)` で取得した
+      // named cache を使うので、`caches.default` を delete しても消えない。
+      // 上の `app.get('*', cache({ cacheName: 'r2-image-cache', ... }))` と
+      // 同じ名前を `caches.open()` で開いて delete する必要がある。
+      // ベストエフォート: cache 操作の失敗で upload 自体は失敗扱いにしない。
+      try {
+        const cacheUrl = new URL(c.req.url)
+        cacheUrl.pathname = `/${key}`
+        cacheUrl.search = ''
+        const cacheKey = cacheUrl.toString()
+        const namedCache = await caches.open('r2-image-cache')
+        await namedCache.delete(cacheKey)
+      } catch (cacheError) {
+        console.warn('Cache invalidation skipped:', cacheError)
+      }
+
       // 互換性のためテキストで返す
       return c.text(key)
       
@@ -289,8 +317,14 @@ function getCacheControl(key: string): string {
   if (key.includes('screenshot_')) {
     return 'public, max-age=3600' // 1時間
   }
-  // ロゴなどの静的画像は長期キャッシュ
-  return 'public, max-age=31536000, immutable' // 1年
+  // ロゴなどの静的画像。
+  // 過去 'public, max-age=31536000, immutable' で運用していたが、書き込み中の
+  // 空レスポンスや古いレスポンスが Cloudflare CDN に 1年 immutable で固定化
+  // される事故があり得るため短縮。
+  //   - max-age=86400 (ブラウザ 1日) … 通常はブラウザキャッシュで十分
+  //   - s-maxage=300 (CDN 5分) … 万一空がキャッシュされても 5 分で復旧
+  //   - immutable は外す (アップロード後の差し替えを許可)
+  return 'public, max-age=86400, s-maxage=300'
 }
 
 async function streamToArrayBuffer(stream: ReadableStream): Promise<ArrayBuffer> {
